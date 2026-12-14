@@ -4,6 +4,7 @@
 
 #include "board_config.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_gc9a01.h"
 #include "esp_lcd_io_spi.h"
@@ -90,7 +91,10 @@ esp_err_t round_display_init(void)
 
     const esp_lcd_panel_dev_config_t panel_config = {
         .reset_gpio_num = -1, /* LCD reset is tied to the board power circuit. */
-        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        /* This glass wires red and blue the other way round: with RGB, pink came
+         * out purple. White, black and grey look the same either way, which is why
+         * the earlier white-on-black eyes never showed it. */
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR,
         .bits_per_pixel = 16,
     };
     err = esp_lcd_new_panel_gc9a01(io, &panel_config, &s_panel);
@@ -101,18 +105,41 @@ esp_err_t round_display_init(void)
         (err = esp_lcd_panel_init(s_panel)) != ESP_OK ||
         /* This GC9A01 glass needs the panel's inversion mode for true colors. */
         (err = esp_lcd_panel_invert_color(s_panel, true)) != ESP_OK ||
+        /* The picture came out mirrored left to right (a raised brow on the wrong
+         * side, left and right gaze swapped), so flip it in the controller. */
+        (err = esp_lcd_panel_mirror(s_panel, true, false)) != ESP_OK ||
         (err = esp_lcd_panel_disp_on_off(s_panel, true)) != ESP_OK) {
         return err;
     }
 
-    const gpio_config_t backlight = {
-        .pin_bit_mask = 1ULL << ROUND_LCD_BL_GPIO,
-        .mode = GPIO_MODE_OUTPUT,
+    /* The backlight runs on PWM so it can be dimmed while the pet sleeps. */
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_8_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
     };
-    if ((err = gpio_config(&backlight)) != ESP_OK) {
+    if ((err = ledc_timer_config(&timer)) != ESP_OK) {
         return err;
     }
-    return gpio_set_level(ROUND_LCD_BL_GPIO, 1);
+    const ledc_channel_config_t channel = {
+        .gpio_num = ROUND_LCD_BL_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 256, /* 8-bit timer: 256 is fully on */
+        .hpoint = 0,
+    };
+    return ledc_channel_config(&channel);
+}
+
+void round_display_set_backlight(uint8_t level)
+{
+    /* Squared so the steps look even to the eye: brightness is not linear in duty. */
+    const uint32_t duty = level >= 255U ? 256U : ((uint32_t)level * level) / 255U;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
 void round_display_touch_marker(uint16_t x, uint16_t y, bool visible)
@@ -130,6 +157,20 @@ static void set_physical_pixel(int x, int y, uint16_t rgb565)
         mark_rows(&s_ink_top, &s_ink_bottom, y, y);
         mark_rows(&s_dirty_top, &s_dirty_bottom, y, y);
     }
+}
+
+uint16_t *round_display_frame(void)
+{
+    return s_frame;
+}
+
+void round_display_mark_rows(int top, int bottom)
+{
+    if (top < 0) { top = 0; }
+    if (bottom > ROUND_LCD_HEIGHT - 1) { bottom = ROUND_LCD_HEIGHT - 1; }
+    if (top > bottom) { return; }
+    mark_rows(&s_ink_top, &s_ink_bottom, top, bottom);
+    mark_rows(&s_dirty_top, &s_dirty_bottom, top, bottom);
 }
 
 bool oled_display_is_color(void) { return true; }

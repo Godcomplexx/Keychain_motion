@@ -12,6 +12,9 @@
 #define MPU_WHO_AM_I  0x75
 #define MPU_PWR_MGMT_1 0x6B
 #define MPU_ACCEL_XOUT_H 0x3B
+#define MPU_GYRO_XOUT_H 0x43
+#define MPU_PWR_MGMT_2 0x6C
+#define MPU_GYRO_CONFIG 0x1B
 #define I2C_HALF_PERIOD_US 5
 
 static const char *TAG = "round_motion";
@@ -164,7 +167,17 @@ bool round_motion_init(void)
             ((id & 0x7EU) == 0x68U || (id & 0x7EU) == 0x70U) &&
             write_register(address, MPU_PWR_MGMT_1, 0x00)) {
             s_address = address;
+            /* The gyro range: +-1000 deg/s (bits 4:3 = 10). The default +-250 clipped a quick spin. */
+            (void)write_register(address, MPU_GYRO_CONFIG, 0x10);
             ESP_LOGI(TAG, "MPU-6050 found at 0x%02x, WHO_AM_I=0x%02x", address, id);
+            /* Does it have a gyroscope, and is it switched on? PWR_MGMT_2 bits 0-2 put the gyro
+             * axes on standby; the default range is +-250 deg/s. */
+            uint8_t pwr2 = 0xFF, gyro[6] = {0};
+            if (read_registers(address, MPU_PWR_MGMT_2, &pwr2, 1) &&
+                read_registers(address, MPU_GYRO_XOUT_H, gyro, sizeof(gyro))) {
+                ESP_LOGI(TAG, "gyro check: PWR_MGMT_2=0x%02x raw=%02x%02x %02x%02x %02x%02x", pwr2,
+                         gyro[0], gyro[1], gyro[2], gyro[3], gyro[4], gyro[5]);
+            }
             return true;
         }
     }
@@ -206,5 +219,26 @@ bool round_motion_read_raw(round_motion_sample_t *sample)
     sample->x_g = (int16_t)((uint16_t)raw[0] << 8 | raw[1]) / 16384.0f;
     sample->y_g = (int16_t)((uint16_t)raw[2] << 8 | raw[3]) / 16384.0f;
     sample->z_g = (int16_t)((uint16_t)raw[4] << 8 | raw[5]) / 16384.0f;
+    return true;
+}
+
+bool round_motion_read_gyro(round_motion_sample_t *rate)
+{
+    if (s_address == 0 || rate == NULL) {
+        return false;
+    }
+    uint8_t raw[6];
+    if (!read_registers(s_address, MPU_GYRO_XOUT_H, raw, sizeof(raw))) {
+        return false;
+    }
+    /* +-1000 deg/s range has 32.8 raw counts per deg/s. */
+    round_motion_sample_t chip;
+    chip.x_g = (int16_t)((uint16_t)raw[0] << 8 | raw[1]) / 32.8f;
+    chip.y_g = (int16_t)((uint16_t)raw[2] << 8 | raw[3]) / 32.8f;
+    chip.z_g = (int16_t)((uint16_t)raw[4] << 8 | raw[5]) / 32.8f;
+    /* The same chip-to-screen mapping as the accelerometer: x right, y up, z out of the glass. */
+    rate->x_g = along(&chip, ROUND_MPU_AXIS_RIGHT);
+    rate->y_g = along(&chip, ROUND_MPU_AXIS_UP);
+    rate->z_g = along(&chip, ROUND_MPU_AXIS_OUT);
     return true;
 }

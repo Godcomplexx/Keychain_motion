@@ -53,3 +53,6 @@ Desktop.ini
 
 # Screen recordings - kept locally, too heavy for the repository history
 docs/assets/*.mp4
+
+# graphify knowledge-graph output, generated locally
+graphify-out/
